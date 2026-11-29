@@ -1,0 +1,20 @@
+{
+  "name": "notes-api",
+  "repo": "your-name/notes-api",
+  "localPath": "~/src/notes-api",
+  "baseBranch": "trunk",
+  "otherBaseBranches": ["release/1.x"],
+  "builderModel": "sonnet:high",
+  "judgeModel": "opus:high",
+  "builderArgs": [],
+  "judgeArgs": [],
+  "rules": [
+    "Read AGENTS.md at the repo root before the first edit.",
+    "Code, comments, and commit messages are written in English."
+  ],
+  "acceptanceCriteria": [
+    "`bun run check` and `bun test` both pass.",
+    "Any new dependency is justified in the pull request body."
+  ],
+  "taskTypes": ["feature", "fix", "chore"]
+}
