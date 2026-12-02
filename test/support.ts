@@ -1,6 +1,7 @@
 import { Effect, Stream } from "effect"
 import type { Issue, Project, Review, Status } from "../src/Domain.ts"
-import { CommandFailed } from "../src/Errors.ts"
+import { claimLabels, STATUSES } from "../src/Domain.ts"
+import { CommandFailed, IOException } from "../src/Errors.ts"
 import type { FileSystemService } from "../src/FileSystem.ts"
 import type { GithubService } from "../src/Github.ts"
 import type { AgentRequest, AgentResult, PiService } from "../src/Pi.ts"
@@ -37,15 +38,22 @@ export const review = (pass: boolean, summary = pass ? "All good." : "The export
   summary,
 })
 
-/** A GitHub stub that records every call, in order. */
-export const githubStub = (options: { merged?: boolean; openPr?: string | null } = {}) => {
+/**
+ * A GitHub stub that records every call, in order. `view` is what a fresh read of an issue shows;
+ * by default a status:ready feature with the number asked for.
+ */
+export const githubStub = (
+  options: { merged?: boolean; openPr?: string | null; view?: (number: number) => Issue } = {},
+) => {
   const statuses: Array<Status> = []
+  const claims: Array<{ number: number; labels: ReadonlyArray<string> }> = []
   const comments: Array<string> = []
   const merges: Array<string> = []
   const prBodies: Array<string> = []
   const service: GithubService = {
     syncLabels: () => Effect.void,
-    viewIssue: () => Effect.succeed(issue([])),
+    viewIssue: (_project, number) =>
+      Effect.succeed(options.view?.(number) ?? { ...issue(["type:feature", STATUSES.ready]), number }),
     listIssues: () => Effect.succeed([]),
     addLabel: (_project, current, label) => Effect.succeed({ ...current, labels: [...current.labels, label] }),
     setStatus: (_project, current, status) => {
@@ -54,6 +62,12 @@ export const githubStub = (options: { merged?: boolean; openPr?: string | null }
         ...current,
         labels: [...current.labels.filter((label) => !label.startsWith("status:")), status],
       })
+    },
+    claim: (_project, current) => {
+      statuses.push(STATUSES.inProgress)
+      const labels = claimLabels(current.labels).after
+      claims.push({ number: current.number, labels })
+      return Effect.succeed({ ...current, labels })
     },
     commentOnIssue: (_project, _number, body) => {
       comments.push(body)
@@ -76,7 +90,7 @@ export const githubStub = (options: { merged?: boolean; openPr?: string | null }
       return Effect.void
     },
   }
-  return { service, statuses, comments, merges, prBodies }
+  return { service, statuses, comments, merges, prBodies, claims }
 }
 
 /** A pi stub: one canned answer per builder or judge run, in order. */
@@ -129,12 +143,22 @@ export const processStub = (answer: (command: ReadonlyArray<string>) => AttemptR
   return { service, calls }
 }
 
-/** An in-memory file system: only the paths put into it exist. */
-export const fileSystemStub = (existing: ReadonlyArray<string> = []) => {
-  const paths = new Set<string>(existing)
+/** An in-memory file system: only the paths and files put into it exist. */
+export const fileSystemStub = (existing: ReadonlyArray<string> = [], initial: Readonly<Record<string, string>> = {}) => {
+  const paths = new Set<string>([...existing, ...Object.keys(initial)])
+  const files = new Map<string, string>(Object.entries(initial))
   const service: FileSystemService = {
-    readFile: () => Effect.succeed(""),
-    writeFile: () => Effect.void,
+    readFile: (path) => {
+      const contents = files.get(path)
+      return contents === undefined
+        ? Effect.fail(new IOException({ message: `read ${path}: no such file` }))
+        : Effect.succeed(contents)
+    },
+    writeFile: (path, contents) =>
+      Effect.sync(() => {
+        files.set(path, contents)
+        paths.add(path)
+      }),
     appendFile: () => Effect.void,
     exists: (path) => Effect.sync(() => paths.has(path)),
     isDirectory: (path) => Effect.sync(() => paths.has(path)),
@@ -142,7 +166,7 @@ export const fileSystemStub = (existing: ReadonlyArray<string> = []) => {
     remove: (path) => Effect.sync(() => void paths.delete(path)),
     readDir: () => Effect.succeed([]),
   }
-  return { service, paths }
+  return { service, paths, files }
 }
 
 export const notifyStub = () => {
@@ -162,5 +186,6 @@ export const deps = (overrides: Partial<Deps> = {}): Deps => ({
   process: processStub().service,
   fs: fileSystemStub().service,
   notify: notifyStub().service,
+  conflicts: new Set<string>(),
   ...overrides,
 })

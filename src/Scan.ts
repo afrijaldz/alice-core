@@ -1,6 +1,6 @@
 import { Cause, Duration, Effect, Exit } from "effect"
 import { Config } from "./Config.ts"
-import { hasTypeLabel, STATUSES, type Project } from "./Domain.ts"
+import { hasTypeLabel, heldByOtherRunner, STATUSES, type Project } from "./Domain.ts"
 import { message, type CommandFailed, type ConfigError, type IOException } from "./Errors.ts"
 import { FileSystem } from "./FileSystem.ts"
 import type { FileSystemService } from "./FileSystem.ts"
@@ -11,7 +11,7 @@ import type { PiService } from "./Pi.ts"
 import { Process } from "./Process.ts"
 import type { ProcessService } from "./Process.ts"
 import type { Deps, TaskFailure } from "./Task.ts"
-import { closeIfMerged, executeTaskWith, step } from "./Task.ts"
+import { closeIfMerged, executeTaskWith, gateFor, gateLine, noConflicts, step } from "./Task.ts"
 import { Notify } from "./Telegram.ts"
 import type { NotifyService } from "./Telegram.ts"
 
@@ -23,6 +23,7 @@ const depsFromContext: Effect.Effect<Deps, never, GithubService | PiService | Pr
       process: yield* Process,
       fs: yield* FileSystem,
       notify: yield* Notify,
+      conflicts: noConflicts(),
     }
   },
 )
@@ -43,6 +44,8 @@ export const scanWith = (
     for (const project of projects) {
       const stuck = yield* deps.github.listIssues(project, STATUSES.inProgress, { assignedToMe: true })
       for (const issue of stuck) {
+        // Another runner's task is that runner's business.
+        if (heldByOtherRunner(issue)) continue
         yield* step(
           `${project.repo}#${issue.number} is still marked ${STATUSES.inProgress}; if nothing is working on it, start it with run ${project.name} ${issue.number} --resume`,
         )
@@ -58,9 +61,19 @@ export const scanWith = (
         }
       }
 
+      // Both gates are read every pass, so a conflict that ends is noticed even when no task runs.
+      const builderGate = yield* gateFor(deps, project, "builder")
+      yield* gateFor(deps, project, "judge")
+
       const ready = yield* deps.github.listIssues(project, STATUSES.ready, { assignedToMe: true })
-      yield* step(`${project.name}: ${ready.length} task(s) waiting`)
-      for (const issue of ready) {
+      const changesRequested = yield* deps.github.listIssues(project, STATUSES.changesRequested, { assignedToMe: true })
+      const queue = [...ready, ...changesRequested].sort((a, b) => a.number - b.number)
+      yield* step(`${project.name}: ${queue.length} task(s) waiting`)
+      if (builderGate.gate !== "start") {
+        yield* step(`${gateLine(project, "builder", builderGate)}; no builder starts this pass`)
+        continue
+      }
+      for (const issue of queue) {
         if (!hasTypeLabel(issue)) {
           yield* step(`${project.repo}#${issue.number} skipped: it carries no type:* label`)
           continue
