@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { WORKTREES_DIR } from "../src/Config.ts"
-import { baseBranch, branchName, STATUSES } from "../src/Domain.ts"
+import { PEER_FILE, SWITCHES_FILE, WORKTREES_DIR } from "../src/Config.ts"
+import { baseBranch, branchName, RUNNER_LABEL, STATUSES } from "../src/Domain.ts"
+import { ALL_ON, encodeSwitches, pause } from "../src/Switches.ts"
 import { parseVerdict, piArgs } from "../src/Pi.ts"
 import { builderBrief, executeTaskWith, judgeBrief, type Deps } from "../src/Task.ts"
 import {
@@ -88,6 +89,13 @@ describe("prompts", () => {
     expect(prompt).toContain("NO_CHANGE_NEEDED")
     expect(prompt).toContain("OWNER_DECISION_NEEDED")
     expect(prompt).toContain("No push, no pull request, no branch switch")
+    expect(prompt).not.toContain("A reviewer asked for changes")
+  })
+
+  test("after a change request, the builder is told to read the newest review first", () => {
+    const prompt = builderBrief(project, issue(["type:feature"]), null, [], true)
+    expect(prompt).toContain("A reviewer asked for changes")
+    expect(prompt).toContain("read the newest review and its comments with `gh`")
   })
 
   test("the judge is told to answer with one JSON object", () => {
@@ -233,5 +241,89 @@ describe("one task", () => {
     const worktreeCalls = process.calls.filter((call) => call.includes("worktree"))
     expect(worktreeCalls[0]).toContain("worktree remove --force")
     expect(worktreeCalls.at(-1)).toContain("worktree prune")
+  })
+})
+
+const switchesFile = (switches: Parameters<typeof encodeSwitches>[0]) => ({ [SWITCHES_FILE]: encodeSwitches(switches) })
+const peerFiles = (peerSwitches: Parameters<typeof encodeSwitches>[0]) => ({
+  [PEER_FILE]: JSON.stringify({ name: "<peer>", stateDir: "/peer/state", projects: ["demo"] }),
+  "/peer/state/switches.json": encodeSwitches(peerSwitches),
+})
+
+describe("gates and the claim", () => {
+  test("run fails before the claim when builders are paused", async () => {
+    const github = githubStub()
+    const pi = piStub([])
+    const fs = fileSystemStub([], switchesFile(pause(ALL_ON, ["builder"], null)))
+    const exit = await Effect.runPromise(
+      Effect.exit(
+        executeTaskWith(makeDeps({ github: github.service, pi: pi.service, fs: fs.service }), project, issue(["type:feature"]), {
+          merge: false,
+          resume: false,
+        }),
+      ),
+    )
+    expect(exit._tag).toBe("Failure")
+    if (exit._tag === "Failure") expect(String(exit.cause)).toContain("builders are paused")
+    expect(github.statuses).toHaveLength(0)
+    expect(pi.requests).toHaveLength(0)
+  })
+
+  test("judges off here and on for the peer: the attempt ends at in-review, unjudged and unmerged", async () => {
+    const github = githubStub()
+    const pi = piStub([prBody("## Summary\n\nAdds the export.")])
+    const notify = notifyStub()
+    const fs = fileSystemStub([], { ...switchesFile(pause(ALL_ON, ["judge"], "demo")), ...peerFiles(pause(ALL_ON, ["builder"], null)) })
+    await run(
+      makeDeps({ github: github.service, pi: pi.service, notify: notify.service, fs: fs.service }),
+      ["type:feature"],
+      { merge: true, resume: false },
+    )
+    expect(github.statuses).toEqual([STATUSES.inProgress, STATUSES.inReview])
+    expect(pi.requests.map((request) => request.role)).toEqual(["builder"])
+    expect(github.merges).toHaveLength(0)
+    expect(github.comments.some((body) => body.startsWith("<!-- alice-core:review -->"))).toBe(false)
+    const waiting = notify.messages.filter((text) => text.includes("waiting for the <peer> review"))
+    expect(waiting).toHaveLength(1)
+  })
+
+  test("judges paused with no peer: the attempt ends at in-review with one note", async () => {
+    const github = githubStub()
+    const pi = piStub([prBody("## Summary\n\nAdds the export.")])
+    const notify = notifyStub()
+    const fs = fileSystemStub([], switchesFile(pause(ALL_ON, ["judge"], null)))
+    await run(makeDeps({ github: github.service, pi: pi.service, notify: notify.service, fs: fs.service }), ["type:feature"])
+    expect(github.statuses.at(-1)).toBe(STATUSES.inReview)
+    expect(pi.requests).toHaveLength(1)
+    expect(notify.messages.filter((text) => text.includes("judges paused"))).toHaveLength(1)
+  })
+
+  test("the issue is read again before the claim, and a moved label stops the task", async () => {
+    const github = githubStub({ view: (number) => ({ ...issue(["type:feature", STATUSES.inReview]), number }) })
+    const pi = piStub([])
+    await run(makeDeps({ github: github.service, pi: pi.service }), ["type:feature", STATUSES.ready])
+    expect(github.claims).toHaveLength(0)
+    expect(github.statuses).toHaveLength(0)
+    expect(pi.requests).toHaveLength(0)
+  })
+
+  test("in-progress is claimed again only with --resume", async () => {
+    const github = githubStub({ view: (number) => ({ ...issue(["type:feature", STATUSES.inProgress]), number }) })
+    const pi = piStub([prBody("## Summary\n\nAdds the export."), JSON.stringify(review(true))])
+    await run(makeDeps({ github: github.service, pi: pi.service }), ["type:feature", STATUSES.inProgress], {
+      merge: false,
+      resume: true,
+    })
+    expect(github.claims).toHaveLength(1)
+  })
+
+  test("the claim carries the runner label and drops another runner's", async () => {
+    const github = githubStub({
+      view: (number) => ({ ...issue(["type:feature", STATUSES.changesRequested, "runner:other"]), number }),
+    })
+    const pi = piStub([prBody("## Summary\n\nAddresses the review."), JSON.stringify(review(true))])
+    await run(makeDeps({ github: github.service, pi: pi.service }), ["type:feature", STATUSES.changesRequested])
+    expect(github.claims[0]?.labels).toEqual(["type:feature", STATUSES.inProgress, RUNNER_LABEL])
+    expect(pi.requests[0]?.prompt).toContain("A reviewer asked for changes")
   })
 })

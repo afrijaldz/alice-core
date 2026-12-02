@@ -1,5 +1,5 @@
 import { Context, Effect, Layer } from "effect"
-import { ALL_STATUSES, STATUS_COLORS, type Issue, type Project, type Status } from "./Domain.ts"
+import { ALL_STATUSES, claimLabels, RUNNER_COLOR, RUNNER_LABEL, STATUS_COLORS, type Issue, type Project, type Status } from "./Domain.ts"
 import { attempt, CommandFailed, TaskError } from "./Errors.ts"
 import { Process, type ProcessService } from "./Process.ts"
 
@@ -13,6 +13,11 @@ export interface GithubService {
   ) => Effect.Effect<ReadonlyArray<Issue>, CommandFailed | TaskError>
   readonly addLabel: (project: Project, issue: Issue, label: string) => Effect.Effect<Issue, CommandFailed>
   readonly setStatus: (project: Project, issue: Issue, status: Status) => Effect.Effect<Issue, CommandFailed>
+  /**
+   * Moves the issue to status:in-progress, adds runner:alice-core, and removes every other status
+   * and runner:* label. The runner label is created first when the repo does not have it.
+   */
+  readonly claim: (project: Project, issue: Issue) => Effect.Effect<Issue, CommandFailed>
   readonly commentOnIssue: (project: Project, number: number, body: string) => Effect.Effect<string, CommandFailed>
   readonly commentOnPullRequest: (project: Project, prUrl: string, body: string) => Effect.Effect<string, CommandFailed>
   readonly closeIssueNotPlanned: (project: Project, number: number) => Effect.Effect<void, CommandFailed>
@@ -119,6 +124,32 @@ export const live: Layer.Layer<GithubService, never, ProcessService> = Layer.eff
       ]).pipe(Effect.as({ ...issue, labels: [...issue.labels.filter((label) => !label.startsWith("status:")), status] }))
     }
 
+    const ensureRunnerLabel = (project: Project): Effect.Effect<void, CommandFailed> =>
+      gh(["label", "list", "--repo", project.repo, "--search", RUNNER_LABEL, "--json", "name", "--jq", ".[].name"]).pipe(
+        Effect.flatMap((result) =>
+          result.stdout.split("\n").includes(RUNNER_LABEL)
+            ? Effect.void
+            : gh(["label", "create", RUNNER_LABEL, "--repo", project.repo, "--color", RUNNER_COLOR]).pipe(Effect.asVoid),
+        ),
+      )
+
+    const claim: GithubService["claim"] = (project, issue) =>
+      Effect.gen(function* () {
+        yield* ensureRunnerLabel(project)
+        const labels = claimLabels(issue.labels)
+        yield* gh([
+          "issue",
+          "edit",
+          String(issue.number),
+          "--repo",
+          project.repo,
+          "--add-label",
+          labels.add.join(","),
+          ...labels.remove.flatMap((label) => ["--remove-label", label]),
+        ])
+        return { ...issue, labels: labels.after }
+      })
+
     const commentOnIssue: GithubService["commentOnIssue"] = (project, number, body) =>
       process
         .run(["gh", "issue", "comment", String(number), "--repo", project.repo, "--body-file", "-"], { input: body })
@@ -159,6 +190,7 @@ export const live: Layer.Layer<GithubService, never, ProcessService> = Layer.eff
         for (const status of ALL_STATUSES) {
           yield* gh(["label", "create", status, "--repo", project.repo, "--color", STATUS_COLORS[status], "--force"])
         }
+        yield* gh(["label", "create", RUNNER_LABEL, "--repo", project.repo, "--color", RUNNER_COLOR, "--force"])
         for (const kind of project.taskTypes) {
           yield* gh(["label", "create", `type:${kind}`, "--repo", project.repo, "--color", "c5def5", "--force"])
         }
@@ -173,6 +205,7 @@ export const live: Layer.Layer<GithubService, never, ProcessService> = Layer.eff
       listIssues,
       addLabel,
       setStatus,
+      claim,
       commentOnIssue,
       commentOnPullRequest,
       closeIssueNotPlanned: (project, number) =>

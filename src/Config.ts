@@ -8,6 +8,9 @@ import { FileSystem, type FileSystemService } from "./FileSystem.ts"
 export const CONFIG_DIR = join(homedir(), ".config", "alice-core")
 export const PROJECTS_DIR = join(CONFIG_DIR, "projects")
 export const TELEGRAM_FILE = join(CONFIG_DIR, "telegram.json")
+export const STATE_DIR = join(CONFIG_DIR, "state")
+export const SWITCHES_FILE = join(STATE_DIR, "switches.json")
+export const PEER_FILE = join(CONFIG_DIR, "peer.json")
 export const WORKTREES_DIR = join(homedir(), ".local", "share", "alice-core", "worktrees")
 export const LOGS_DIR = join(homedir(), ".local", "share", "alice-core", "logs")
 
@@ -22,7 +25,7 @@ export interface ConfigService {
 
 export const Config = Context.Service<ConfigService>("alice-core/Config")
 
-const decode = <A>(schema: Schema.ConstraintDecoder<unknown>, file: string, raw: string): Effect.Effect<A, ConfigError> =>
+export const decode = <A>(schema: Schema.ConstraintDecoder<unknown>, file: string, raw: string): Effect.Effect<A, ConfigError> =>
   attempt(
     (cause) => new ConfigError({ message: `${file}: ${message(cause)}` }),
     () => Schema.decodeSync(schema)(JSON.parse(raw)) as A,

@@ -35,15 +35,24 @@ import type { ProcessService } from "./Process.ts"
 import { Process } from "./Process.ts"
 import type { NotifyService } from "./Telegram.ts"
 import { Notify } from "./Telegram.ts"
+import { gate, plural, readPeer, readSwitches, type Gate, type Role } from "./Switches.ts"
 
-/** The six services a task needs, as plain values, so a test can hand over fakes. */
+/** The services a task needs, as plain values, so a test can hand over fakes. */
 export interface Deps {
   readonly github: GithubService
   readonly pi: PiService
   readonly process: ProcessService
   readonly fs: FileSystemService
   readonly notify: NotifyService
+  /**
+   * Gate conflicts already announced on Telegram, as "<project>/<role>". It only decides whether a
+   * note goes out (one when a conflict starts, one when it ends), never what the runner does.
+   */
+  readonly conflicts: Set<string>
 }
+
+/** Fresh memory for `Deps.conflicts`. */
+export const noConflicts = (): Set<string> => new Set<string>()
 
 export type TaskFailure = TaskError | CommandFailed | ConfigError | IOException | AgentFailed | NotifyFailed
 
@@ -82,6 +91,7 @@ export const builderBrief = (
   issue: Issue,
   feedback: string | null,
   conflicts: ReadonlyArray<string>,
+  changesRequested = false,
 ): string => {
   const lines = [
     `You are the builder on "${project.name}". The change you are asked for belongs to this worktree;`,
@@ -89,6 +99,16 @@ export const builderBrief = (
     "",
     ...issueBlock(project, issue),
   ]
+
+  if (changesRequested) {
+    lines.push(
+      "",
+      "### A reviewer asked for changes",
+      "A pull request for this task is already open on this branch, and a reviewer asked for changes on it.",
+      `Before you change anything, read the newest review and its comments with \`gh\` (for example`,
+      "`gh pr view --comments` and `gh api repos/{owner}/{repo}/pulls/<number>/reviews`). Then address every point.",
+    )
+  }
 
   if (feedback !== null) {
     lines.push(
@@ -207,6 +227,7 @@ const builderRound = (
   branch: string,
   base: string,
   feedback: string | null,
+  changesRequested: boolean,
 ): Effect.Effect<RoundResult, TaskFailure> => {
   const path = worktreeOf(project, issue, "builder")
   return Effect.gen(function* () {
@@ -224,7 +245,7 @@ const builderRound = (
 
     const built: AgentResult = yield* deps.pi.run({
       role: "builder",
-      prompt: builderBrief(project, issue, feedback, conflicts),
+      prompt: builderBrief(project, issue, feedback, conflicts, changesRequested),
       model: project.builderModel,
       cwd: path,
       tools: BUILDER_TOOLS,
@@ -357,6 +378,57 @@ export const closeIfMerged = (
     return true
   })
 
+export interface GateResult {
+  readonly gate: Gate
+  /** The peer's name, when a peer.json exists. */
+  readonly peer: string | null
+}
+
+/** One line that says why a role does not start. Empty for "start". */
+export const gateLine = (project: Project, role: Role, result: GateResult): string => {
+  const peer = result.peer ?? "the peer"
+  switch (result.gate) {
+    case "start":
+      return ""
+    case "paused":
+      return `${project.name}: ${plural(role)} are paused`
+    case "peer":
+      return `${project.name}: ${plural(role)} are paused here and on for ${peer}, so ${peer} runs them`
+    case "conflict":
+      return `${project.name}: ${role} conflict, ${plural(role)} are on here and for ${peer} (or its switches cannot be read); no ${role} starts until one side pauses them`
+  }
+}
+
+/**
+ * Reads both switch files and decides whether this runner may start the role. A conflict prints
+ * one line every time it is seen, and sends one Telegram note when it starts and one when it ends.
+ */
+export const gateFor = (
+  deps: Deps,
+  project: Project,
+  role: Role,
+): Effect.Effect<GateResult, ConfigError | IOException> =>
+  Effect.gen(function* () {
+    const own = yield* readSwitches(deps.fs)
+    const peer = yield* readPeer(deps.fs)
+    const result: GateResult = { gate: gate(own, peer, project.name, role), peer: peer?.name ?? null }
+    const key = `${project.name}/${role}`
+    if (result.gate === "conflict") {
+      const line = gateLine(project, role, result)
+      yield* step(line)
+      if (!deps.conflicts.has(key)) {
+        deps.conflicts.add(key)
+        yield* deps.notify.send(`⚠️ ${project.repo}: ${line}`).pipe(Effect.ignore)
+      }
+    } else if (deps.conflicts.has(key)) {
+      deps.conflicts.delete(key)
+      yield* deps.notify
+        .send(`✅ ${project.repo}: the ${role} conflict with ${result.peer ?? "the peer"} is over (${result.gate})`)
+        .pipe(Effect.ignore)
+    }
+    return result
+  })
+
 /** Everything that reports a failure is best effort; the original error is what escapes. */
 const reportFailure = (deps: Deps, project: Project, issue: Issue, error: unknown): Effect.Effect<void> =>
   Effect.gen(function* () {
@@ -372,10 +444,11 @@ const reportFailure = (deps: Deps, project: Project, issue: Issue, error: unknow
 export const executeTaskWith = (
   deps: Deps,
   project: Project,
-  issue: Issue,
+  listed: Issue,
   options: RunOptions,
 ): Effect.Effect<void, TaskFailure> =>
   Effect.gen(function* () {
+    let issue = listed
     const kind = yield* check(() => taskTypeOf(issue))
     if (!project.taskTypes.includes(kind)) {
       return yield* Effect.fail(
@@ -396,9 +469,29 @@ export const executeTaskWith = (
     // Nothing is started when the work already landed.
     if (yield* closeIfMerged(deps, project, issue)) return
 
+    const builderGate = yield* gateFor(deps, project, "builder")
+    if (builderGate.gate !== "start") {
+      return yield* Effect.fail(
+        new TaskError({ message: `No builder starts for #${issue.number}. ${gateLine(project, "builder", builderGate)}` }),
+      )
+    }
+
+    // Labels may have moved since the issue was listed; the claim goes by what is on it now.
+    const fresh = yield* deps.github.viewIssue(project, issue.number)
+    const claimable =
+      fresh.labels.includes(STATUSES.ready) ||
+      fresh.labels.includes(STATUSES.changesRequested) ||
+      (options.resume && fresh.labels.includes(STATUSES.inProgress))
+    if (!claimable) {
+      const current = fresh.labels.filter((label) => label.startsWith("status:")).join(", ") || "no status label"
+      yield* step(`${project.repo}#${issue.number} not claimed: it now carries ${current}`)
+      return
+    }
+    const changesRequested = fresh.labels.includes(STATUSES.changesRequested)
+
     yield* step(`${project.repo}#${issue.number} — ${issue.title}`)
     yield* step(`branch ${branch}, cut from ${base}`)
-    yield* deps.github.setStatus(project, issue, STATUSES.inProgress)
+    issue = yield* deps.github.claim(project, fresh)
     yield* deps.notify
       .send(
         `▶️ ${project.repo}#${issue.number} started (builder ${project.builderModel}, judge ${project.judgeModel})\n${issue.title}\n${issue.url}`,
@@ -409,9 +502,24 @@ export const executeTaskWith = (
       let feedback: string | null = null
       for (let attempt = 1; attempt <= MAX_REVIEW_ROUNDS; attempt++) {
         yield* step(`attempt ${attempt} of ${MAX_REVIEW_ROUNDS}`)
-        const built: RoundResult = yield* builderRound(deps, project, issue, branch, base, feedback)
+        const built: RoundResult = yield* builderRound(deps, project, issue, branch, base, feedback, changesRequested)
         if (built._tag === "Finished") return
         yield* deps.github.setStatus(project, issue, STATUSES.inReview)
+
+        const judgeGate = yield* gateFor(deps, project, "judge")
+        if (judgeGate.gate !== "start") {
+          yield* step(`no judge here, left at ${STATUSES.inReview}: ${built.prUrl}`)
+          if (judgeGate.gate === "peer") {
+            yield* deps.notify
+              .send(`👀 ${project.repo}#${issue.number} waiting for the ${judgeGate.peer ?? "peer"} review\n${built.prUrl}`)
+              .pipe(Effect.ignore)
+          } else if (judgeGate.gate === "paused") {
+            yield* deps.notify
+              .send(`⏸️ ${project.repo}#${issue.number} judges paused, left at ${STATUSES.inReview}\n${built.prUrl}`)
+              .pipe(Effect.ignore)
+          }
+          return
+        }
         const judged: Judged = yield* judgeRound(deps, project, issue, branch, base, built.prUrl)
 
         if (judged.review.pass) {
@@ -476,6 +584,7 @@ export const executeTask = (
       process: yield* Process,
       fs: yield* FileSystem,
       notify: yield* Notify,
+      conflicts: noConflicts(),
     }
     return yield* executeTaskWith(deps, project, issue, options)
   })

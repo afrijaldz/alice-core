@@ -1,8 +1,9 @@
 import { Schema } from "effect"
 
-/** The six states a task can be in. One at a time, and the label is the only record of it. */
+/** The seven states a task can be in. One at a time, and the label is the only record of it. */
 export const STATUSES = {
   ready: "status:ready",
+  changesRequested: "status:changes-requested",
   inProgress: "status:in-progress",
   inReview: "status:in-review",
   blocked: "status:blocked",
@@ -16,11 +17,34 @@ export const ALL_STATUSES: ReadonlyArray<Status> = Object.values(STATUSES)
 
 export const STATUS_COLORS: Readonly<Record<Status, string>> = {
   "status:ready": "0e8a16",
+  "status:changes-requested": "d93f0b",
   "status:in-progress": "fbca04",
   "status:in-review": "1d76db",
   "status:blocked": "b60205",
   "status:failed": "000000",
   "status:done": "5319e7",
+}
+
+/** Which runner holds a task. The claim adds this one and removes any other runner:* label. */
+export const RUNNER_LABEL = "runner:alice-core"
+export const RUNNER_COLOR = "bfd4f2"
+
+/** Whether the issue is held by a runner other than this one. */
+export const heldByOtherRunner = (issue: Issue): boolean =>
+  issue.labels.some((label) => label.startsWith("runner:") && label !== RUNNER_LABEL)
+
+/**
+ * What a claim does to an issue's labels: status:in-progress and runner:alice-core go on, every
+ * other status and runner:* label comes off.
+ */
+export const claimLabels = (
+  labels: ReadonlyArray<string>,
+): { readonly add: ReadonlyArray<string>; readonly remove: ReadonlyArray<string>; readonly after: ReadonlyArray<string> } => {
+  const add = [STATUSES.inProgress, RUNNER_LABEL]
+  const owned = (label: string) => label.startsWith("status:") || label.startsWith("runner:")
+  const remove = labels.filter((label) => owned(label) && !add.includes(label))
+  const after = [...labels.filter((label) => !owned(label)), ...add]
+  return { add, remove, after }
 }
 
 /** Rejections allowed before the task is parked at status:blocked. */
@@ -95,6 +119,32 @@ export const TelegramFileSchema = Schema.Struct({
   tokenFile: Schema.String,
   chatId: Schema.Number,
   threadId: Schema.NullOr(Schema.Number),
+})
+
+/**
+ * One entry of a switches file. The file format is shared with other runners, so the builder
+ * switch is stored as "workers" and the judge switch as "reviewers". Nothing else uses these words.
+ */
+export const SwitchNameSchema = Schema.Literals(["workers", "reviewers"])
+export type SwitchName = typeof SwitchNameSchema.Type
+
+const SwitchList = Schema.Array(SwitchNameSchema)
+
+/** `state/switches.json`: what is paused, per level. A name in a list means that switch is off. */
+export const SwitchesFileSchema = Schema.Struct({
+  global: SwitchList,
+  workspaces: Schema.Record(Schema.String, SwitchList),
+  projects: Schema.Record(Schema.String, SwitchList),
+})
+
+export type Switches = typeof SwitchesFileSchema.Type
+
+/** `peer.json`: another runner that shares some projects with this one. */
+export const PeerFileSchema = Schema.Struct({
+  name: Schema.String,
+  stateDir: Schema.String,
+  projects: Strings,
+  workspace: Schema.optionalKey(Schema.String),
 })
 
 export const ReviewSchema = Schema.Struct({
